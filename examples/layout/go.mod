@@ -1,6 +1,6 @@
 module ella.to/ecs/examples/layout
 
-go 1.27rc2
+go 1.27
 
 require (
 	ella.to/ecs v0.0.1
