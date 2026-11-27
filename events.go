@@ -35,6 +35,7 @@ type Events[T any] struct {
 	front      []T    // events sent since the last flush
 	back       []T    // events sent the frame before that
 	frontStart uint64 // sequence number of front[0]; back ends here
+	hasPtrs    bool   // T holds pointers, so flush/clear must zero dropped events
 }
 
 // eventQueue is the type-erased view of an Events[T], used by the World to
@@ -65,7 +66,9 @@ func (ev *Events[T]) Reader() EventReader[T] {
 // allocates.
 func (ev *Events[T]) flush() {
 	ev.frontStart += uint64(len(ev.front))
-	clear(ev.back) // zero dropped events so anything they point at can be GC'd
+	if ev.hasPtrs {
+		clear(ev.back) // zero dropped events so anything they point at can be GC'd
+	}
 	ev.front, ev.back = ev.back[:0], ev.front
 }
 
@@ -75,8 +78,10 @@ func (ev *Events[T]) flush() {
 // resumes at the next event sent rather than replaying or skipping one.
 func (ev *Events[T]) clear() {
 	ev.frontStart += uint64(len(ev.front))
-	clear(ev.front) // zero dropped events so anything they point at can be GC'd
-	clear(ev.back)
+	if ev.hasPtrs {
+		clear(ev.front) // zero dropped events so anything they point at can be GC'd
+		clear(ev.back)
+	}
 	ev.front = ev.front[:0]
 	ev.back = ev.back[:0]
 }
@@ -100,19 +105,28 @@ type EventReader[T any] struct {
 // system that reacts to events by sending more from looping forever.
 func (r *EventReader[T]) Each(fn func(T)) {
 	ev := r.ev
-	backStart := ev.frontStart - uint64(len(ev.back))
-	if r.next < backStart {
-		r.next = backStart // anything older has been flushed away
+	frontStart := ev.frontStart
+	back := ev.back
+	front := ev.front
+	backStart := frontStart - uint64(len(back))
+	next := r.next
+	if next < backStart {
+		next = backStart // anything older has been flushed away
 	}
-	for r.next < ev.frontStart {
-		fn(ev.back[r.next-backStart])
-		r.next++
+	if next < frontStart {
+		for _, item := range back[next-backStart:] {
+			fn(item)
+		}
+		next = frontStart
 	}
-	end := ev.frontStart + uint64(len(ev.front))
-	for r.next < end {
-		fn(ev.front[r.next-ev.frontStart])
-		r.next++
+	end := frontStart + uint64(len(front))
+	if next < end {
+		for _, item := range front[next-frontStart:] {
+			fn(item)
+		}
+		next = end
 	}
+	r.next = next
 }
 
 // Clear marks every currently buffered event as seen without visiting it.
@@ -131,7 +145,7 @@ func (w *World) Events[T any]() *Events[T] {
 	if q, ok := w.events[t]; ok {
 		return q.(*Events[T])
 	}
-	q := &Events[T]{}
+	q := &Events[T]{hasPtrs: hasPointers(t)}
 	w.events[t] = q
 	w.eventsList = append(w.eventsList, q)
 	return q
