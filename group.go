@@ -72,46 +72,14 @@ func (g *groupState) onRemove(d uint32) {
 	}
 }
 
-func (g *groupState) swapAll(i, j uint32) {
-	if i == j {
-		return
-	}
-	for _, st := range g.storages {
-		st.swapDense(i, j)
-	}
-}
-
 // sort orders [0 : size) in ascending entity-index order in lock-step across
 // every storage in the group, then sorts each storage's tail [size : len).
+//
+// The prefix holds the same entities in every storage, so sorting each storage
+// on its own yields the same order in all of them.
 func (g *groupState) sort() {
-	n := int(g.size)
-	if n > 1 {
-		lead := g.storages[0]
-		siftDown := func(root, end int) {
-			for {
-				child := 2*root + 1
-				if child >= end {
-					return
-				}
-				if child+1 < end && lead.entityAt(uint32(child)).index() < lead.entityAt(uint32(child+1)).index() {
-					child++
-				}
-				if lead.entityAt(uint32(root)).index() >= lead.entityAt(uint32(child)).index() {
-					return
-				}
-				g.swapAll(uint32(root), uint32(child))
-				root = child
-			}
-		}
-		for start := n/2 - 1; start >= 0; start-- {
-			siftDown(start, n)
-		}
-		for end := n - 1; end > 0; end-- {
-			g.swapAll(0, uint32(end))
-			siftDown(0, end)
-		}
-	}
 	for _, st := range g.storages {
+		st.sortRange(0, g.size)
 		st.sortRange(g.size, uint32(st.storageLen()))
 		st.checkIdentity()
 	}
@@ -206,9 +174,6 @@ func (g Group2[A, B]) Slices() ([]Entity, []A, []B) {
 // destroying the current entity or removing A/B from it is safe.
 func (g Group2[A, B]) Each(fn func(Entity, *A, *B)) {
 	n := int(g.state.size)
-	if n == 0 {
-		return
-	}
 	ae, ad, bd := g.a.entities[:n], g.a.dense[:n], g.b.dense[:n]
 	for i := n - 1; i >= 0; i-- {
 		fn(ae[i], &ad[i], &bd[i])
@@ -295,12 +260,8 @@ func (g Group3[A, B, C]) Slices() ([]Entity, []A, []B, []C) {
 // Each calls fn for every entity in the group. Iteration runs backwards so
 // destroying the current entity or removing A/B/C from it is safe.
 func (g Group3[A, B, C]) Each(fn func(Entity, *A, *B, *C)) {
-	n := int(g.state.size)
-	if n == 0 {
-		return
-	}
-	ae, ad, bd, cd := g.a.entities[:n], g.a.dense[:n], g.b.dense[:n], g.c.dense[:n]
-	for i := n - 1; i >= 0; i-- {
+	ae, ad, bd, cd := g.a.entities, g.a.dense, g.b.dense, g.c.dense
+	for i := int(g.state.size) - 1; i >= 0; i-- {
 		fn(ae[i], &ad[i], &bd[i], &cd[i])
 	}
 }

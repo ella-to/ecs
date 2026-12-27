@@ -57,6 +57,17 @@ func (q *removeCmdQueue[T]) reset() {
 	q.entities = q.entities[:0]
 }
 
+// findQueue returns the queue of concrete type *Q in list, or nil. A scan of
+// pointer compares beats a map for the handful of types a buffer sees.
+func findQueue[Q any](list []cmdQueue) *Q {
+	for _, q := range list {
+		if v, ok := any(q).(*Q); ok {
+			return v
+		}
+	}
+	return nil
+}
+
 // Commands buffers structural world mutations (Set, Remove, Destroy) so
 // parallel passes (EachParallel, EachChunkParallel, or parallel Schedule
 // systems) can record changes safely and apply them at a synchronization point
@@ -69,9 +80,7 @@ func (q *removeCmdQueue[T]) reset() {
 type Commands struct {
 	mu       sync.Mutex
 	destroys []Entity
-	sets     map[reflect.Type]cmdQueue
 	setList  []cmdQueue
-	removes  map[reflect.Type]cmdQueue
 	remList  []cmdQueue
 	pending  int
 }
@@ -107,19 +116,12 @@ func (c *Commands) DestroyBatch(entities []Entity) {
 
 // Set queues attaching or replacing component T on e when Apply runs.
 func (c *Commands) Set[T any](e Entity, value T) {
-	t := reflect.TypeFor[T]()
 	c.mu.Lock()
-	if c.sets == nil {
-		c.sets = make(map[reflect.Type]cmdQueue)
-	}
-	q, ok := c.sets[t]
-	if !ok {
-		sq := &setCmdQueue[T]{hasPtrs: hasPointers(t)}
-		c.sets[t] = sq
+	sq := findQueue[setCmdQueue[T]](c.setList)
+	if sq == nil {
+		sq = &setCmdQueue[T]{hasPtrs: hasPointers(reflect.TypeFor[T]())}
 		c.setList = append(c.setList, sq)
-		q = sq
 	}
-	sq := q.(*setCmdQueue[T])
 	sq.items = append(sq.items, setItem[T]{e: e, v: value})
 	c.pending++
 	c.mu.Unlock()
@@ -127,19 +129,12 @@ func (c *Commands) Set[T any](e Entity, value T) {
 
 // Remove queues detaching component T from e when Apply runs.
 func (c *Commands) Remove[T any](e Entity) {
-	t := reflect.TypeFor[T]()
 	c.mu.Lock()
-	if c.removes == nil {
-		c.removes = make(map[reflect.Type]cmdQueue)
-	}
-	q, ok := c.removes[t]
-	if !ok {
-		rq := &removeCmdQueue[T]{}
-		c.removes[t] = rq
+	rq := findQueue[removeCmdQueue[T]](c.remList)
+	if rq == nil {
+		rq = &removeCmdQueue[T]{}
 		c.remList = append(c.remList, rq)
-		q = rq
 	}
-	rq := q.(*removeCmdQueue[T])
 	rq.entities = append(rq.entities, e)
 	c.pending++
 	c.mu.Unlock()

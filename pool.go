@@ -53,6 +53,7 @@ type Pool struct {
 	gen  atomic.Uint64 // (seq << 16) | uint64(active); active == 0 means closed
 	_    [cacheLineSize]byte
 	rem  atomic.Int32
+	next atomic.Int32 // next unclaimed index into tasks
 	_    [cacheLineSize]byte
 	done chan struct{}
 }
@@ -139,8 +140,8 @@ func (p *Pool) runWorker(id int, w *poolWorker) {
 		if idx >= active {
 			continue
 		}
-		if tasks := p.tasks; tasks != nil {
-			tasks[idx]()
+		if p.tasks != nil {
+			p.runTasks(idx)
 		} else {
 			lo := idx * p.chunk
 			hi := min(lo+p.chunk, p.n)
@@ -152,18 +153,40 @@ func (p *Pool) runWorker(id int, w *poolWorker) {
 	}
 }
 
+// runTasks runs tasks[i], then keeps claiming unstarted tasks until none are
+// left.
+func (p *Pool) runTasks(i int) {
+	for ; i < len(p.tasks); i = int(p.next.Add(1)) - 1 {
+		p.tasks[i]()
+	}
+}
+
 func (p *Pool) publish(active int) {
 	p.seq++
 	p.gen.Store((p.seq << 16) | uint64(active))
+	woke := false
 	for i := range active - 1 {
 		if p.workers[i].parked.Load() {
 			select {
 			case p.workers[i].wake <- struct{}{}:
+				woke = true
 			default:
 			}
 		}
 	}
+	if woke {
+		flushRunNext()
+	}
 }
+
+// flushRunNext makes the goroutine this one readied last immediately stealable.
+//
+// The scheduler keeps that goroutine in the current P's runnext slot, which
+// other Ps only steal after a back-off sleep (tens of microseconds on Linux).
+// The caller is about to run its own share of the pass, so without this the last
+// worker would start late and hold up the whole pass. Readying a no-op moves it
+// to the ordinary run queue.
+func flushRunNext() { go func() {}() }
 
 func alignUp(v, align int) int {
 	return (v + align - 1) &^ (align - 1)
@@ -242,12 +265,14 @@ func dispatchRange(pool *Pool, n, workers int, run func(lo, hi int)) {
 		hi := min(lo+chunk, n)
 		wg.Go(func() { run(lo, hi) })
 	}
+	flushRunNext()
 	run(0, min(chunk, n))
 	wg.Wait()
 }
 
-// dispatchTasks runs a slice of independent tasks concurrently, executing
-// tasks[0] inline on the calling goroutine.
+// dispatchTasks runs a slice of independent tasks concurrently. With a pool, the
+// caller and each worker start with one task and then claim the remaining ones, so
+// a stage may hold more tasks than the pool has workers.
 func dispatchTasks(pool *Pool, tasks []func()) {
 	n := len(tasks)
 	if n == 0 {
@@ -259,12 +284,14 @@ func dispatchTasks(pool *Pool, tasks []func()) {
 	}
 
 	if pool != nil && pool.mu.TryLock() {
-		if !pool.closed && n-1 <= len(pool.workers) {
+		if !pool.closed && len(pool.workers) > 0 {
+			active := min(n, len(pool.workers)+1)
 			pool.tasks = tasks
 			pool.rangeFn = nil
-			pool.rem.Store(int32(n))
-			pool.publish(n)
-			tasks[0]()
+			pool.next.Store(int32(active))
+			pool.rem.Store(int32(active))
+			pool.publish(active)
+			pool.runTasks(0)
 			if pool.rem.Add(-1) != 0 {
 				<-pool.done
 			}
@@ -280,6 +307,7 @@ func dispatchTasks(pool *Pool, tasks []func()) {
 		fn := tasks[i]
 		wg.Go(fn)
 	}
+	flushRunNext()
 	tasks[0]()
 	wg.Wait()
 }

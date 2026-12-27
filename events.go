@@ -141,6 +141,14 @@ func (r *EventReader[T]) Clear() {
 // Like Storage, the lookup costs a reflection map hit: call it at system
 // construction and keep the result, not inside the frame loop.
 func (w *World) Events[T any]() *Events[T] {
+	for i, q := range w.eventsList {
+		if ev, ok := q.(*Events[T]); ok {
+			return ev
+		}
+		if i == fastScan-1 {
+			break
+		}
+	}
 	t := reflect.TypeFor[T]()
 	if q, ok := w.events[t]; ok {
 		return q.(*Events[T])

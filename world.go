@@ -6,15 +6,10 @@ import (
 	"slices"
 )
 
-// fastSlotCap is the threshold up to which World.Storage scans a tiny inline
-// slice of (type, storage) pairs instead of hashing into the Go map. Every
-// entry is written once at component registration and never mutated on hit.
-const fastSlotCap = 8
-
-type storageSlot struct {
-	typ reflect.Type
-	st  storage
-}
+// fastScan is how many of the first registered storages World.Storage checks
+// with a plain type assertion (one pointer compare each) before hashing into
+// the Go map.
+const fastScan = 16
 
 // World owns all entities and their components.
 //
@@ -29,7 +24,6 @@ type World struct {
 	versions   []uint32 // current version per entity index
 	masks      []uint64 // bitmask of components (IDs 0..63) per entity index
 	free       []uint32 // destroyed indices ready for reuse
-	slots      []storageSlot
 	storages   map[reflect.Type]storage
 	list       []storage // same storages as a flat slice, indexed by storage ID
 	groups     []*groupState
@@ -41,7 +35,6 @@ type World struct {
 // NewWorld creates an empty World.
 func NewWorld() *World {
 	return &World{
-		slots:    make([]storageSlot, 0, fastSlotCap),
 		storages: make(map[reflect.Type]storage),
 		events:   make(map[reflect.Type]eventQueue),
 	}
@@ -107,11 +100,12 @@ func (w *World) Destroy(e Entity) {
 	for m != 0 {
 		id := bits.TrailingZeros64(m)
 		m &= m - 1
-		w.list[id].removeIndex(index)
+		w.list[id].drop(index)
 	}
+	w.masks[index] = 0
 	if len(w.list) > 64 {
 		for _, s := range w.list[64:] {
-			s.removeIndex(index)
+			s.drop(index)
 		}
 	}
 	w.versions[index]++
@@ -183,20 +177,24 @@ func (w *World) Clean() {
 // should cache the returned *Storage[T] and use its methods directly: they do
 // the same work as World.Set/Get minus the per-call type lookup.
 func (w *World) Storage[T any]() *Storage[T] {
-	t := reflect.TypeFor[T]()
-	if len(w.list) <= fastSlotCap {
-		for i := range w.slots {
-			if w.slots[i].typ == t {
-				return w.slots[i].st.(*Storage[T])
-			}
+	for i, st := range w.list {
+		if s, ok := st.(*Storage[T]); ok {
+			return s
 		}
-	} else if s, ok := w.storages[t]; ok {
-		return s.(*Storage[T])
+		if i == fastScan-1 {
+			break
+		}
 	}
-	return w.createStorage[T](t)
+	return w.lookupStorage[T]()
 }
 
-func (w *World) createStorage[T any](t reflect.Type) *Storage[T] {
+// lookupStorage is the slow path of Storage: a map lookup, creating the storage
+// on first use.
+func (w *World) lookupStorage[T any]() *Storage[T] {
+	t := reflect.TypeFor[T]()
+	if s, ok := w.storages[t]; ok {
+		return s.(*Storage[T])
+	}
 	id := uint32(len(w.list))
 	var bit uint64
 	if id < 64 {
@@ -211,9 +209,6 @@ func (w *World) createStorage[T any](t reflect.Type) *Storage[T] {
 	}
 	w.storages[t] = s
 	w.list = append(w.list, s)
-	if len(w.slots) < fastSlotCap {
-		w.slots = append(w.slots, storageSlot{typ: t, st: s})
-	}
 	return s
 }
 
@@ -228,10 +223,7 @@ func (w *World) Set[T any](e Entity, value T) {
 // Get returns a pointer to e's component of type T, or nil if e is dead or
 // has no such component. The pointer is valid until the component is removed.
 func (w *World) Get[T any](e Entity) *T {
-	if !w.Alive(e) {
-		return nil
-	}
-	return w.Storage[T]().get(e.index())
+	return w.Storage[T]().Get(e)
 }
 
 // Has reports whether e has a component of type T.
