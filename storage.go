@@ -1,6 +1,7 @@
 package ecs
 
 import (
+	"math/bits"
 	"reflect"
 	"slices"
 )
@@ -33,7 +34,7 @@ func hasPointers(t reflect.Type) bool {
 // storage is the type-erased view of a Storage[T], used by World and Group
 // for lifecycle, cleanup, and lock-step packing.
 type storage interface {
-	removeIndex(index uint32)
+	drop(index uint32)
 	clear()
 	denseIndex(index uint32) uint32
 	swapDense(i, j uint32)
@@ -108,11 +109,16 @@ func (s *Storage[T]) Set(e Entity, value T) {
 
 // Get returns a pointer to e's component, or nil if e is dead or has no such
 // component. Equivalent to World.Get without the per-call storage lookup.
+//
+// A dead entity has no components, so comparing the stored handle with e covers
+// both the "alive" and "has it" checks, and keeps Get small enough to inline.
 func (s *Storage[T]) Get(e Entity) *T {
-	if !s.w.Alive(e) {
-		return nil
+	if index := e.index(); index < uint32(len(s.sparse)) {
+		if d := int(s.sparse[index]); d < len(s.entities) && s.entities[d] == e {
+			return &s.dense[d]
+		}
 	}
-	return s.get(e.index())
+	return nil
 }
 
 // Has reports whether e has this component.
@@ -157,10 +163,15 @@ func (s *Storage[T]) get(index uint32) *T {
 	return &s.dense[d]
 }
 
+// growSparse extends sparse to cover index. It at least doubles the length
+// (within existing capacity) so ascending inserts don't regrow it one slot at a
+// time.
 func (s *Storage[T]) growSparse(index uint32) {
 	oldLen := len(s.sparse)
 	newLen := int(index) + 1
-	s.sparse = slices.Grow(s.sparse, newLen-oldLen)[:newLen]
+	s.sparse = slices.Grow(s.sparse, newLen-oldLen)
+	newLen = max(newLen, min(2*oldLen, cap(s.sparse)))
+	s.sparse = s.sparse[:newLen]
 	tail := s.sparse[oldLen:]
 	for i := range tail {
 		tail[i] = none
@@ -207,6 +218,15 @@ func (s *Storage[T]) swapDense(i, j uint32) {
 // removeIndex deletes the component by swapping the last dense element into
 // its slot, keeping the dense slice packed with no holes.
 func (s *Storage[T]) removeIndex(index uint32) {
+	if s.bit != 0 {
+		s.w.masks[index] &^= s.bit
+	}
+	s.drop(index)
+}
+
+// drop is removeIndex without the component mask update, which Destroy does
+// once for all storages.
+func (s *Storage[T]) drop(index uint32) {
 	d := s.denseIndex(index)
 	if d == none {
 		return
@@ -230,8 +250,8 @@ func (s *Storage[T]) removeIndex(index uint32) {
 	s.dense = s.dense[:last]
 	s.entities = s.entities[:last]
 	s.sparse[index] = none
-	if s.bit != 0 {
-		s.w.masks[index] &^= s.bit
+	if last == 0 {
+		s.identity = true // empty again, so the next fill can be in order
 	}
 }
 
@@ -253,42 +273,58 @@ func (s *Storage[T]) clear() {
 	s.identity = true
 }
 
+// sortRange orders the dense slots [lo, hi) by ascending entity index.
 func (s *Storage[T]) sortRange(lo, hi uint32) {
-	n := int(hi - lo)
-	if n <= 1 {
+	if s.identity || hi-lo <= 1 {
 		return
 	}
-	// Fast O(len(sparse)) compaction when sorting the entire dense slice and
-	// sparse is reasonably dense relative to len(dense).
-	if lo == 0 && int(hi) == len(s.dense) && len(s.sparse) <= 4*n {
-		slot := uint32(0)
-		sparse := s.sparse
-		for idx := range sparse {
-			d := sparse[idx]
-			if d == none {
+	// Walking sparse visits entities in ascending index order, so each one found
+	// in the range belongs in the next slot: O(len(sparse)), no comparisons.
+	if useSparseSort(len(s.sparse), int(hi-lo)) {
+		slot := lo
+		for idx, d := range s.sparse {
+			if d-lo >= hi-lo { // also rejects none
 				continue
 			}
 			if d != slot {
-				s.swapDense(d, slot)
+				moved := s.entities[slot]
+				s.dense[d], s.dense[slot] = s.dense[slot], s.dense[d]
+				s.entities[d], s.entities[slot] = moved, s.entities[d]
+				s.sparse[moved.index()] = d
+				s.sparse[idx] = slot
 			}
-			slot++
+			if slot++; slot == hi {
+				return
+			}
 		}
 		return
 	}
-	// General in-place heapsort over [lo, hi), zero allocations.
+	heapSort(int(hi-lo),
+		func(i, j int) bool { return s.entities[lo+uint32(i)].index() < s.entities[lo+uint32(j)].index() },
+		func(i, j int) { s.swapDense(lo+uint32(i), lo+uint32(j)) })
+}
+
+// useSparseSort reports whether walking a sparse array of the given length
+// beats a comparison sort of n elements.
+func useSparseSort(sparseLen, n int) bool {
+	return sparseLen/n <= 16*bits.Len(uint(n))
+}
+
+// heapSort sorts n elements in place with zero allocations.
+func heapSort(n int, less func(i, j int) bool, swap func(i, j int)) {
 	siftDown := func(root, end int) {
 		for {
 			child := 2*root + 1
 			if child >= end {
 				return
 			}
-			if child+1 < end && s.entities[lo+uint32(child)].index() < s.entities[lo+uint32(child+1)].index() {
+			if child+1 < end && less(child, child+1) {
 				child++
 			}
-			if s.entities[lo+uint32(root)].index() >= s.entities[lo+uint32(child)].index() {
+			if !less(root, child) {
 				return
 			}
-			s.swapDense(lo+uint32(root), lo+uint32(child))
+			swap(root, child)
 			root = child
 		}
 	}
@@ -296,16 +332,21 @@ func (s *Storage[T]) sortRange(lo, hi uint32) {
 		siftDown(start, n)
 	}
 	for end := n - 1; end > 0; end-- {
-		s.swapDense(lo, lo+uint32(end))
+		swap(0, end)
 		siftDown(0, end)
 	}
 }
 
+// checkIdentity re-detects identity order after a sort. Looking at the last
+// element is only enough when the whole storage is sorted, which a grouped
+// storage (sorted prefix + sorted tail) need not be.
 func (s *Storage[T]) checkIdentity() {
-	n := len(s.dense)
-	if n == 0 || s.entities[n-1].index() == uint32(n-1) {
-		s.identity = true
+	for d, e := range s.entities {
+		if e.index() != uint32(d) {
+			return
+		}
 	}
+	s.identity = true
 }
 
 func (s *Storage[T]) storageLen() int             { return len(s.dense) }

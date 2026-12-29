@@ -136,6 +136,10 @@ func (q Query2[A, B]) Each(fn func(Entity, *A, *B)) {
 	q.eachSparse(fn)
 }
 
+// eachSparse walks the smaller storage and probes the other. While the probed
+// storage is in identity order it is indexed directly; fn may break that order by
+// destroying the entity it is visiting, so the flag is re-checked after every
+// call and the rest of the pass falls back to sparse lookups.
 func (q Query2[A, B]) eachSparse(fn func(Entity, *A, *B)) {
 	a, b := q.a, q.b
 	// Prefer the smaller storage as driver; on tie, prefer non-identity so the
@@ -153,21 +157,15 @@ func (q Query2[A, B]) eachSparse(fn func(Entity, *A, *B)) {
 				e := ae[d]
 				if idx := e.index(); idx < lim {
 					fn(e, &ad[d], &bd[idx])
+					if !b.identity {
+						q.probeFromA(d, fn)
+						return
+					}
 				}
 			}
 			return
 		}
-		bs := b.sparse
-		bsLen := uint32(len(bs))
-		for d := len(ad) - 1; d >= 0; d-- {
-			e := ae[d]
-			idx := e.index()
-			if idx < bsLen {
-				if bi := bs[idx]; bi != none {
-					fn(e, &ad[d], &bd[bi])
-				}
-			}
-		}
+		q.probeFromA(len(ad), fn)
 	} else {
 		bd := b.dense
 		if len(bd) == 0 {
@@ -181,19 +179,43 @@ func (q Query2[A, B]) eachSparse(fn func(Entity, *A, *B)) {
 				e := be[d]
 				if idx := e.index(); idx < lim {
 					fn(e, &ad[idx], &bd[d])
+					if !a.identity {
+						q.probeFromB(d, fn)
+						return
+					}
 				}
 			}
 			return
 		}
-		as := a.sparse
-		asLen := uint32(len(as))
-		for d := len(bd) - 1; d >= 0; d-- {
-			e := be[d]
-			idx := e.index()
-			if idx < asLen {
-				if ai := as[idx]; ai != none {
-					fn(e, &ad[ai], &bd[d])
-				}
+		q.probeFromB(len(bd), fn)
+	}
+}
+
+// probeFromA visits slots [0, n) of A through the other storage's sparse array.
+func (q Query2[A, B]) probeFromA(n int, fn func(Entity, *A, *B)) {
+	ad, ae := q.a.dense[:n], q.a.entities[:n]
+	bd, bs := q.b.dense, q.b.sparse
+	bsLen := uint32(len(bs))
+	for i := len(ad) - 1; i >= 0; i-- {
+		e := ae[i]
+		if idx := e.index(); idx < bsLen {
+			if bi := bs[idx]; bi != none {
+				fn(e, &ad[i], &bd[bi])
+			}
+		}
+	}
+}
+
+// probeFromB visits slots [0, n) of B through the other storage's sparse array.
+func (q Query2[A, B]) probeFromB(n int, fn func(Entity, *A, *B)) {
+	bd, be := q.b.dense[:n], q.b.entities[:n]
+	ad, as := q.a.dense, q.a.sparse
+	asLen := uint32(len(as))
+	for i := len(bd) - 1; i >= 0; i-- {
+		e := be[i]
+		if idx := e.index(); idx < asLen {
+			if ai := as[idx]; ai != none {
+				fn(e, &ad[ai], &bd[i])
 			}
 		}
 	}
@@ -310,28 +332,15 @@ func (q Query3[A, B, C]) eachSparse(fn func(Entity, *A, *B, *C)) {
 				e := ae[d]
 				if idx := e.index(); idx < lim {
 					fn(e, &ad[d], &bd[idx], &cd[idx])
+					if !b.identity || !c.identity {
+						q.probeFromA(d, fn)
+						return
+					}
 				}
 			}
 			return
 		}
-		bs, cs := b.sparse, c.sparse
-		bsLen, csLen := uint32(len(bs)), uint32(len(cs))
-		for d := la - 1; d >= 0; d-- {
-			e := ae[d]
-			idx := e.index()
-			if idx >= bsLen || idx >= csLen {
-				continue
-			}
-			bi := bs[idx]
-			if bi == none {
-				continue
-			}
-			ci := cs[idx]
-			if ci == none {
-				continue
-			}
-			fn(e, &ad[d], &bd[bi], &cd[ci])
-		}
+		q.probeFromA(la, fn)
 	case 1:
 		be := b.entities[:lb]
 		if a.identity && c.identity {
@@ -341,28 +350,15 @@ func (q Query3[A, B, C]) eachSparse(fn func(Entity, *A, *B, *C)) {
 				e := be[d]
 				if idx := e.index(); idx < lim {
 					fn(e, &ad[idx], &bd[d], &cd[idx])
+					if !a.identity || !c.identity {
+						q.probeFromB(d, fn)
+						return
+					}
 				}
 			}
 			return
 		}
-		as, cs := a.sparse, c.sparse
-		asLen, csLen := uint32(len(as)), uint32(len(cs))
-		for d := lb - 1; d >= 0; d-- {
-			e := be[d]
-			idx := e.index()
-			if idx >= asLen || idx >= csLen {
-				continue
-			}
-			ai := as[idx]
-			if ai == none {
-				continue
-			}
-			ci := cs[idx]
-			if ci == none {
-				continue
-			}
-			fn(e, &ad[ai], &bd[d], &cd[ci])
-		}
+		q.probeFromB(lb, fn)
 	default:
 		ce := c.entities[:lc]
 		if a.identity && b.identity {
@@ -372,28 +368,87 @@ func (q Query3[A, B, C]) eachSparse(fn func(Entity, *A, *B, *C)) {
 				e := ce[d]
 				if idx := e.index(); idx < lim {
 					fn(e, &ad[idx], &bd[idx], &cd[d])
+					if !a.identity || !b.identity {
+						q.probeFromC(d, fn)
+						return
+					}
 				}
 			}
 			return
 		}
-		as, bs := a.sparse, b.sparse
-		asLen, bsLen := uint32(len(as)), uint32(len(bs))
-		for d := lc - 1; d >= 0; d-- {
-			e := ce[d]
-			idx := e.index()
-			if idx >= asLen || idx >= bsLen {
-				continue
-			}
-			ai := as[idx]
-			if ai == none {
-				continue
-			}
-			bi := bs[idx]
-			if bi == none {
-				continue
-			}
-			fn(e, &ad[ai], &bd[bi], &cd[d])
+		q.probeFromC(lc, fn)
+	}
+}
+
+// probeFromA visits slots [0, n) of A through the other storages' sparse arrays.
+func (q Query3[A, B, C]) probeFromA(n int, fn func(Entity, *A, *B, *C)) {
+	ad, ae := q.a.dense[:n], q.a.entities[:n]
+	bd, bs := q.b.dense, q.b.sparse
+	cd, cs := q.c.dense, q.c.sparse
+	bsLen, csLen := uint32(len(bs)), uint32(len(cs))
+	for i := len(ad) - 1; i >= 0; i-- {
+		e := ae[i]
+		idx := e.index()
+		if idx >= bsLen || idx >= csLen {
+			continue
 		}
+		bi := bs[idx]
+		if bi == none {
+			continue
+		}
+		ci := cs[idx]
+		if ci == none {
+			continue
+		}
+		fn(e, &ad[i], &bd[bi], &cd[ci])
+	}
+}
+
+// probeFromB visits slots [0, n) of B through the other storages' sparse arrays.
+func (q Query3[A, B, C]) probeFromB(n int, fn func(Entity, *A, *B, *C)) {
+	bd, be := q.b.dense[:n], q.b.entities[:n]
+	ad, as := q.a.dense, q.a.sparse
+	cd, cs := q.c.dense, q.c.sparse
+	asLen, csLen := uint32(len(as)), uint32(len(cs))
+	for i := len(bd) - 1; i >= 0; i-- {
+		e := be[i]
+		idx := e.index()
+		if idx >= asLen || idx >= csLen {
+			continue
+		}
+		ai := as[idx]
+		if ai == none {
+			continue
+		}
+		ci := cs[idx]
+		if ci == none {
+			continue
+		}
+		fn(e, &ad[ai], &bd[i], &cd[ci])
+	}
+}
+
+// probeFromC visits slots [0, n) of C through the other storages' sparse arrays.
+func (q Query3[A, B, C]) probeFromC(n int, fn func(Entity, *A, *B, *C)) {
+	cd, ce := q.c.dense[:n], q.c.entities[:n]
+	ad, as := q.a.dense, q.a.sparse
+	bd, bs := q.b.dense, q.b.sparse
+	asLen, bsLen := uint32(len(as)), uint32(len(bs))
+	for i := len(cd) - 1; i >= 0; i-- {
+		e := ce[i]
+		idx := e.index()
+		if idx >= asLen || idx >= bsLen {
+			continue
+		}
+		ai := as[idx]
+		if ai == none {
+			continue
+		}
+		bi := bs[idx]
+		if bi == none {
+			continue
+		}
+		fn(e, &ad[ai], &bd[bi], &cd[i])
 	}
 }
 
