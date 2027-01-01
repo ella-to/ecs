@@ -245,6 +245,33 @@ loadNextLevel(w)
 
 ---
 
+## 10. Determinism: `Snapshot`, `Restore`, `Checksum`
+
+The same setup plus the same sequence of operations always produces the same world: same entity IDs, same iteration order, same bytes. That holds for parallel passes too, since `Commands.Apply` orders commands by entity rather than by which worker got there first. Rollback netcode, lockstep and replays build on three calls:
+
+```go
+var ring [64]ecs.Snapshot // reused every lap: no allocations once warm
+
+w.Snapshot(&ring[tick%64])   // save
+w.Restore(&ring[old%64])     // rewind; cached queries, groups and storages stay valid
+sum := w.Checksum()          // equal on two machines <=> they have not diverged
+
+state := w.AppendState(nil)  // full state for a late joiner...
+err := other.LoadState(state) // ...validated before it is applied
+```
+
+What systems have to do to keep it that way:
+
+- Create every `Query`, `Group`, `Events` and reader at setup, in the same order on every machine, before the first entity exists.
+- Take time and input as arguments. No `time.Now`, no global `math/rand`. A `rand.PCG` from `math/rand/v2` is a plain value: store it in a component and it is saved and restored with everything else.
+- Never let map iteration order decide anything. Components holding maps cannot be checksummed.
+- Read events with `TrackedReader` in systems that get re-run after a `Restore`. Use a plain `Reader` for sound and effects, so a replay does not play them twice.
+- Put render-only data on entities with `w.MarkLocal[Sprite]()`. It is skipped by checksums and not rewound, and dropped if the restore un-creates its entity.
+- In `EachParallel`, write only to the current entity or a slot of your own. Float sums accumulated per worker depend on the worker count.
+- Floats are reproducible on one architecture, but Go may fuse `x*y + z` into one rounding on arm64 and not on amd64. Write `float64(x*y) + z` to forbid that, and avoid `math.Sin` and friends, or use integers, when different CPUs must agree exactly.
+
+---
+
 ## Quick Decision Cheat Sheet
 
 | Situation | Use |
@@ -257,3 +284,5 @@ loadNextLevel(w)
 | Destroying / modifying structure in parallel | `Commands` (`DestroyBatch` + `Apply`) |
 | Burst spawning without stalls | `w.Reserve(n)` + cached `Storage[T].Reserve(n)` |
 | Scene reset without GC churn | `w.Clean()` |
+| Rewind, replay, or compare worlds across machines | `w.Snapshot` / `w.Restore` / `w.Checksum` |
+| Send a whole world to another machine | `w.AppendState` / `w.LoadState` |
