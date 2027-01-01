@@ -1,13 +1,37 @@
 package ecs
 
 import (
+	"cmp"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 )
 
 type cmdQueue interface {
 	apply(w *World)
 	reset()
+	stateKey() string
+}
+
+// insertQueue keeps queues ordered by type name. Which type a parallel pass
+// happens to touch first is up to the OS scheduler, and the order types are
+// applied in decides where a Group places an entity.
+func insertQueue(list []cmdQueue, q cmdQueue) []cmdQueue {
+	i, _ := slices.BinarySearchFunc(list, q.stateKey(), func(a cmdQueue, key string) int {
+		return strings.Compare(a.stateKey(), key)
+	})
+	return slices.Insert(list, i, q)
+}
+
+func compareEntity(a, b Entity) int {
+	return cmp.Or(cmp.Compare(a.index(), b.index()), cmp.Compare(a.version(), b.version()))
+}
+
+func sortEntities(es []Entity) {
+	if !slices.IsSortedFunc(es, compareEntity) {
+		slices.SortFunc(es, compareEntity)
+	}
 }
 
 type setItem[T any] struct {
@@ -18,11 +42,18 @@ type setItem[T any] struct {
 type setCmdQueue[T any] struct {
 	items   []setItem[T]
 	hasPtrs bool
+	key     string
 }
+
+func (q *setCmdQueue[T]) stateKey() string { return q.key }
 
 func (q *setCmdQueue[T]) apply(w *World) {
 	if len(q.items) == 0 {
 		return
+	}
+	byEntity := func(a, b setItem[T]) int { return compareEntity(a.e, b.e) }
+	if !slices.IsSortedFunc(q.items, byEntity) {
+		slices.SortStableFunc(q.items, byEntity) // stable: the last Set on an entity wins
 	}
 	st := w.Storage[T]()
 	for i := range q.items {
@@ -40,12 +71,16 @@ func (q *setCmdQueue[T]) reset() {
 
 type removeCmdQueue[T any] struct {
 	entities []Entity
+	key      string
 }
+
+func (q *removeCmdQueue[T]) stateKey() string { return q.key }
 
 func (q *removeCmdQueue[T]) apply(w *World) {
 	if len(q.entities) == 0 {
 		return
 	}
+	sortEntities(q.entities)
 	st := w.Storage[T]()
 	for _, e := range q.entities {
 		st.Remove(e)
@@ -77,6 +112,11 @@ func findQueue[Q any](list []cmdQueue) *Q {
 // frames so steady-state usage allocates nothing. For hot parallel loops,
 // prefer collecting a worker-local slice and flushing once via DestroyBatch
 // instead of calling Destroy per entity.
+//
+// Apply is deterministic: commands are applied in entity order, so the result
+// does not depend on how the workers that recorded them were scheduled. The one
+// thing that stays up to chance is two workers setting the same component of
+// the same entity in one pass; that is a conflict in the calling code.
 type Commands struct {
 	mu       sync.Mutex
 	destroys []Entity
@@ -119,8 +159,9 @@ func (c *Commands) Set[T any](e Entity, value T) {
 	c.mu.Lock()
 	sq := findQueue[setCmdQueue[T]](c.setList)
 	if sq == nil {
-		sq = &setCmdQueue[T]{hasPtrs: hasPointers(reflect.TypeFor[T]())}
-		c.setList = append(c.setList, sq)
+		t := reflect.TypeFor[T]()
+		sq = &setCmdQueue[T]{hasPtrs: hasPointers(t), key: stateName(t)}
+		c.setList = insertQueue(c.setList, sq)
 	}
 	sq.items = append(sq.items, setItem[T]{e: e, v: value})
 	c.pending++
@@ -132,8 +173,8 @@ func (c *Commands) Remove[T any](e Entity) {
 	c.mu.Lock()
 	rq := findQueue[removeCmdQueue[T]](c.remList)
 	if rq == nil {
-		rq = &removeCmdQueue[T]{}
-		c.remList = append(c.remList, rq)
+		rq = &removeCmdQueue[T]{key: stateName(reflect.TypeFor[T]())}
+		c.remList = insertQueue(c.remList, rq)
 	}
 	rq.entities = append(rq.entities, e)
 	c.pending++
@@ -141,8 +182,9 @@ func (c *Commands) Remove[T any](e Entity) {
 }
 
 // Apply executes all queued commands against w (Sets, then Removes, then
-// Destroys) and clears the buffer while retaining backing capacity for reuse.
-// Call Apply from the main goroutine outside parallel passes.
+// Destroys, each in ascending entity order) and clears the buffer while
+// retaining backing capacity for reuse. Call Apply from the main goroutine
+// outside parallel passes.
 func (c *Commands) Apply(w *World) {
 	c.mu.Lock()
 	if c.pending == 0 {
@@ -155,6 +197,7 @@ func (c *Commands) Apply(w *World) {
 	for _, q := range c.remList {
 		q.apply(w)
 	}
+	sortEntities(c.destroys)
 	for _, e := range c.destroys {
 		w.Destroy(e)
 	}
