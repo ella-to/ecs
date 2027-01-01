@@ -247,7 +247,7 @@ loadNextLevel(w)
 
 ## 10. Determinism: `Snapshot`, `Restore`, `Checksum`
 
-The same setup plus the same sequence of operations always produces the same world: same entity IDs, same iteration order, same bytes. That holds for parallel passes too, since `Commands.Apply` orders commands by entity rather than by which worker got there first. Rollback netcode, lockstep and replays build on three calls:
+*Since v0.0.7.* The same setup plus the same sequence of operations always produces the same world: same entity IDs, same iteration order, same bytes. That holds for parallel passes too, since `Commands.Apply` orders commands by entity rather than by which worker got there first. Rollback netcode, lockstep and replays build on three calls:
 
 ```go
 var ring [64]ecs.Snapshot // reused every lap: no allocations once warm

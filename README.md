@@ -1,8 +1,15 @@
 # ecs — a sparse-set Entity Component System
 
-A small, zero-dependency ECS built on Go 1.27 generic methods. ~300 lines of
-stdlib-only code: no reflection in hot paths, no interface boxing, no
-allocations per frame.
+A small, zero-dependency ECS built on Go 1.27 generic methods. Stdlib-only
+code: no reflection in hot paths, no interface boxing, no allocations per frame.
+
+**New in v0.0.7:** the simulation is [deterministic](#determinism), and a world
+can be saved, rewound, compared and sent to another machine: what rollback
+netcode, lockstep and replays need.
+
+```sh
+go get ella.to/ecs@v0.0.7
+```
 
 ```go
 w := ecs.NewWorld()
@@ -133,6 +140,37 @@ one swap per event type. Steady state allocates nothing (see
 `BenchmarkEvents`: ~3 ns/event, 0 allocs). Worlds that never touch events pay
 nothing — the feature is invisible until the first `w.Events[T]()` call.
 
+## Determinism
+
+*Since v0.0.7.* The same setup and the same sequence of operations always give
+the same world: the same entity IDs, the same iteration order, the same bytes.
+That includes parallel passes, because `Commands.Apply` applies what the workers
+recorded in entity order, not in the order they got there.
+
+```go
+var ring [64]ecs.Snapshot // reused every lap: no allocations once warm
+
+w.Snapshot(&ring[tick%64])    // save
+w.Restore(&ring[old%64])      // rewind; cached queries and storages stay valid
+sum := w.Checksum()           // differs on two machines: they have diverged
+
+state := w.AppendState(nil)   // the whole state, for a late joiner...
+err := other.LoadState(state) // ...validated before it is applied
+```
+
+- A restored or loaded world goes on **exactly like the original**, down to the
+  order in which queries visit entities.
+- **Keep sprites and other local data out** with `w.MarkLocal[Sprite]()`. Such
+  components are not rewound, and ignored by checksums.
+- **Events** are saved too. Use `TrackedReader` in systems that run again after
+  a `Restore`, and a plain `Reader` for sound and effects, which should not
+  play twice.
+- **Your systems have to play along:** no clock, no global random numbers, no
+  map iteration order. Floats can differ between processor architectures.
+
+[GUIDE.md](GUIDE.md#10-determinism-snapshot-restore-checksum) has the full list of
+rules.
+
 ## Performance
 
 Running, `go test -bench=. -benchmem .`, 100 000 entities:
@@ -147,6 +185,8 @@ Running, `go test -bench=. -benchmem .`, 100 000 entities:
 | create + 2×`Set` + `Destroy` | 35 ns · 0 allocs |
 | `Events` send + read + flush (1000/frame) | **2.9 ns/event** · 0 allocs |
 | `Clean` (100k entities × 5 components) | 63 µs · 0 allocs — **37× a `Destroy` loop** |
+| `Snapshot` or `Restore` (10k entities × 2 components) | 11 µs · 0 allocs |
+| `Checksum` (the same world) | 106 µs · 0 allocs |
 
 At 60 FPS a frame budget is 16.6 ms; a full two-component pass over 100k
 entities costs 0.18 ms. Nothing allocates, so the GC stays idle no matter how
@@ -261,7 +301,7 @@ for _, e := range doomed {
 ### Iteration order is unspecified
 
 Swap-remove reorders the dense slice, so query order depends on the full
-history of inserts and removes. It *is* deterministic — the same sequence of
+history of inserts and removes. It *is* [deterministic](#determinism) — the same sequence of
 operations always yields the same order, so replays are reproducible — but do
 not rely on any particular order. Sort explicitly if rendering needs a stable
 draw order (e.g. by a `Layer` component).
@@ -353,8 +393,12 @@ Practical guidance, in rough order of impact:
 | `storage.go` | `Storage[T]`: the sparse set |
 | `query.go` | `Query` through `Query5`: cached, allocation-free iteration; `EachParallel` for multi-core passes |
 | `events.go` | `Events[T]` / `EventReader[T]`: double-buffered event queues for system-to-system messaging |
+| `commands.go` | `Commands`: changes recorded in parallel passes, applied in entity order |
+| `snapshot.go` | `Snapshot`, `Restore`, `Checksum`, `AppendState` / `LoadState`, `MarkLocal` |
+| `statecodec.go` | the portable encoding behind checksums and saved state |
 | `ecs_test.go` | correctness tests, including the edge cases above |
 | `events_test.go` | event lifetime, ordering, and zero-allocation tests |
+| `snapshot_test.go`, `determinism_test.go` | saving, restoring and loading; copies behave like the original |
 | `bench_test.go` | the benchmarks quoted above |
 
 ## Examples
