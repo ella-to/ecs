@@ -309,6 +309,100 @@ func TestSnapshotRingDoesNotAllocate(t *testing.T) {
 	if n := testing.AllocsPerRun(20, func() { w.Snapshot(&s); w.Restore(&s) }); n != 0 {
 		t.Fatalf("snapshot+restore allocates %v times", n)
 	}
+	for range 50 {
+		w.Set(w.NewEntity(), simBag{Items: []int32{1, 2, 3}})
+	}
+	w.Snapshot(&s)
+	if n := testing.AllocsPerRun(20, func() { w.Snapshot(&s) }); n != 0 {
+		t.Fatalf("a snapshot of slices allocates %v times", n)
+	}
+	if n := testing.AllocsPerRun(20, func() { w.Restore(&s) }); n != 50 {
+		t.Fatalf("restoring 50 slices allocates %v times", n)
+	}
+}
+
+type simInv struct {
+	Slots [2][]int16
+	Names []string
+	Nest  []struct{ Path []int32 }
+	ByID  map[int][]byte
+}
+
+func TestSnapshotsShareNothing(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 3))
+	w := NewWorld()
+	var es []Entity
+	fill := func(v *simInv) {
+		v.Slots[0], v.Names, v.Nest, v.ByID = nil, nil, nil, nil
+		if r.IntN(4) > 0 {
+			v.Slots[0] = make([]int16, r.IntN(5))
+			for i := range v.Slots[0] {
+				v.Slots[0][i] = int16(r.Int())
+			}
+			v.Names = []string{fmt.Sprint(r.Int()), "x"}[:r.IntN(3)]
+			v.Nest = make([]struct{ Path []int32 }, r.IntN(3))
+			for i := range v.Nest {
+				v.Nest[i].Path = []int32{r.Int32(), r.Int32()}[:r.IntN(3)]
+			}
+			v.ByID = map[int][]byte{1: {byte(r.Int())}, r.IntN(9): nil}
+		}
+		v.Slots[1] = v.Slots[0] // sharing inside the world is fine
+	}
+	scribble := func() { // change everything in place
+		for i := range w.Storage[simInv]().Dense() {
+			v := &w.Storage[simInv]().Dense()[i]
+			for j := range v.Slots[0] {
+				v.Slots[0][j]++
+			}
+			v.Slots[1] = append(v.Slots[1], 7)
+			for j := range v.Names {
+				v.Names[j] += "!"
+			}
+			for j := range v.Nest {
+				for k := range v.Nest[j].Path {
+					v.Nest[j].Path[k]++
+				}
+			}
+			for k, b := range v.ByID {
+				v.ByID[k] = append(b, 1)
+				v.ByID[k][0]++
+			}
+		}
+	}
+	show := func() string { return fmt.Sprintf("%#v", w.Storage[simInv]().Dense()) }
+	snaps := make([]Snapshot, 3)
+	want := make([]string, 3)
+	for i := range 3000 {
+		if r.IntN(3) == 0 && len(es) > 0 {
+			k := r.IntN(len(es))
+			w.Destroy(es[k])
+			es = slices.Delete(es, k, k+1)
+		} else if len(es) < 12 {
+			es = append(es, w.NewEntity())
+			w.Set(es[len(es)-1], simInv{})
+		}
+		for _, e := range es {
+			if r.IntN(2) == 0 {
+				fill(w.Get[simInv](e))
+			}
+		}
+		k := i % 3
+		w.Snapshot(&snaps[k])
+		want[k] = show()
+		scribble()
+		if k = r.IntN(3); i > 3 && r.IntN(3) == 0 {
+			w.Restore(&snaps[k])
+			if got := show(); got != want[k] {
+				t.Fatalf("restored\n%s\nwant\n%s", got, want[k])
+			}
+			scribble()
+			w.Restore(&snaps[k])
+			if got := show(); got != want[k] {
+				t.Fatalf("the world wrote into the snapshot:\n%s\nwant\n%s", got, want[k])
+			}
+			es = append(es[:0], w.Storage[simInv]().Entities()...)
+		}
+	}
 }
 
 func BenchmarkSnapshotRestore(b *testing.B) {

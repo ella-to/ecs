@@ -268,8 +268,8 @@ func (ev *Events[T]) save(into eventSnap) eventSnap {
 		q = &queueSnap[T]{ts: ev.ts}
 	}
 	q.reset()
-	q.front = ev.ts.copyTo(q.front, ev.front)
-	q.back = ev.ts.copyTo(q.back, ev.back)
+	q.front = ev.ts.copyTo(q.front, ev.front, true)
+	q.back = ev.ts.copyTo(q.back, ev.back, true)
 	q.frontStart = ev.frontStart
 	for _, r := range ev.tracked {
 		q.cursors = append(q.cursors, r.r.next)
@@ -290,8 +290,8 @@ func (ev *Events[T]) load(from eventSnap) {
 		}
 		return
 	}
-	ev.front = ev.ts.copyTo(ev.front, q.front)
-	ev.back = ev.ts.copyTo(ev.back, q.back)
+	ev.front = ev.ts.copyTo(ev.front, q.front, false)
+	ev.back = ev.ts.copyTo(ev.back, q.back, false)
 	ev.frontStart = q.frontStart
 	for i, r := range ev.tracked {
 		r.r.next = 0

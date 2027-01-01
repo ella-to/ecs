@@ -302,30 +302,109 @@ func readLen(b []byte, size int) (int, []byte, error) {
 	return int(n), b[k:], nil
 }
 
-// holdsShared reports whether copying a t by assignment would leave the copy
-// sharing mutable memory (slices or maps) with the original.
-func holdsShared(t reflect.Type) bool {
+// detacher replaces every slice and map inside the value at p with a private
+// copy. Where it can, it puts a copy into the memory of the slice in the same
+// place of the value at old, which is about to be overwritten; old may be nil.
+//
+// Pointers, interfaces, funcs and chans stay shared on purpose: in a component
+// they are handles to assets, not simulation state.
+type detacher func(p, old unsafe.Pointer)
+
+// compileDetacher returns nil if copying a t by assignment is enough.
+func compileDetacher(t reflect.Type) detacher {
 	switch t.Kind() {
-	case reflect.Slice, reflect.Map:
-		return true
+	case reflect.Slice:
+		return sliceDetacher(t)
+	case reflect.Map:
+		et := t.Elem()
+		elem := compileDetacher(et)
+		return func(p, _ unsafe.Pointer) {
+			v := reflect.NewAt(t, p).Elem()
+			if v.IsNil() {
+				return
+			}
+			c := reflect.MakeMapWithSize(t, v.Len())
+			for it := v.MapRange(); it.Next(); {
+				if elem == nil {
+					c.SetMapIndex(it.Key(), it.Value())
+					continue
+				}
+				tmp := reflect.New(et)
+				tmp.Elem().Set(it.Value())
+				elem(tmp.UnsafePointer(), nil)
+				c.SetMapIndex(it.Key(), tmp.Elem())
+			}
+			v.Set(c)
+		}
 	case reflect.Array:
-		return t.Len() > 0 && holdsShared(t.Elem())
+		elem, n, size := compileDetacher(t.Elem()), t.Len(), t.Elem().Size()
+		if elem == nil || n == 0 {
+			return nil
+		}
+		return func(p, old unsafe.Pointer) {
+			for i := range n {
+				elem(unsafe.Add(p, uintptr(i)*size), at(old, uintptr(i)*size))
+			}
+		}
 	case reflect.Struct:
+		type part struct {
+			detach detacher
+			off    uintptr
+		}
+		var parts []part
 		for f := range t.Fields() {
-			if holdsShared(f.Type) {
-				return true
+			if d := compileDetacher(f.Type); d != nil {
+				parts = append(parts, part{d, f.Offset})
+			}
+		}
+		if len(parts) == 0 {
+			return nil
+		}
+		return func(p, old unsafe.Pointer) {
+			for _, f := range parts {
+				f.detach(unsafe.Add(p, f.off), at(old, f.off))
 			}
 		}
 	}
-	return false
+	return nil
 }
 
-// unshare replaces every slice and map inside the value at p with a private
-// copy. Pointers, interfaces, funcs and chans stay shared on purpose: in a
-// component they are handles to assets, not simulation state.
-func unshare(t reflect.Type, p unsafe.Pointer) {
-	switch t.Kind() {
-	case reflect.Slice:
+func at(p unsafe.Pointer, off uintptr) unsafe.Pointer {
+	if p == nil {
+		return nil
+	}
+	return unsafe.Add(p, off)
+}
+
+// sliceHeader is the runtime layout of a slice.
+type sliceHeader struct {
+	data     unsafe.Pointer
+	len, cap int
+}
+
+func sliceDetacher(t reflect.Type) detacher {
+	size := t.Elem().Size()
+	if size > 0 && !hasPointers(t.Elem()) {
+		return func(p, old unsafe.Pointer) {
+			h := (*sliceHeader)(p)
+			if h.data == nil {
+				return
+			}
+			bytes := uintptr(h.len) * size
+			to := sliceHeader{len: h.len, cap: h.len}
+			if o := (*sliceHeader)(old); o != nil && o.data != nil && o.cap >= h.len {
+				to.data, to.cap = o.data, o.cap
+			} else {
+				// Without pointers inside, any memory that is big enough and aligned
+				// for everything will do.
+				to.data = unsafe.Pointer(unsafe.SliceData(make([]uint64, (bytes+7)/8)))
+			}
+			copy(unsafe.Slice((*byte)(to.data), bytes), unsafe.Slice((*byte)(h.data), bytes))
+			*h = to
+		}
+	}
+	elem := compileDetacher(t.Elem())
+	return func(p, _ unsafe.Pointer) {
 		v := reflect.NewAt(t, p).Elem()
 		if v.IsNil() {
 			return
@@ -334,38 +413,10 @@ func unshare(t reflect.Type, p unsafe.Pointer) {
 		c := reflect.MakeSlice(t, n, n)
 		reflect.Copy(c, v)
 		v.Set(c)
-		if et := t.Elem(); holdsShared(et) {
+		if elem != nil {
 			base := c.UnsafePointer()
 			for i := range n {
-				unshare(et, unsafe.Add(base, uintptr(i)*et.Size()))
-			}
-		}
-	case reflect.Map:
-		v := reflect.NewAt(t, p).Elem()
-		if v.IsNil() {
-			return
-		}
-		c := reflect.MakeMapWithSize(t, v.Len())
-		et := t.Elem()
-		for it := v.MapRange(); it.Next(); {
-			tmp := reflect.New(et)
-			tmp.Elem().Set(it.Value())
-			unshare(et, tmp.UnsafePointer())
-			c.SetMapIndex(it.Key(), tmp.Elem())
-		}
-		v.Set(c)
-	case reflect.Array:
-		et := t.Elem()
-		if !holdsShared(et) {
-			return
-		}
-		for i := range t.Len() {
-			unshare(et, unsafe.Add(p, uintptr(i)*et.Size()))
-		}
-	case reflect.Struct:
-		for f := range t.Fields() {
-			if holdsShared(f.Type) {
-				unshare(f.Type, unsafe.Add(p, f.Offset))
+				elem(unsafe.Add(base, uintptr(i)*size), nil)
 			}
 		}
 	}

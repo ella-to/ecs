@@ -370,11 +370,12 @@ type typeState[T any] struct {
 	key    string
 	codec  *stateCodec
 	err    error
-	shared bool // T holds slices or maps that copies must not share
+	detach detacher // nil if T holds no slices or maps that copies must not share
+	tmp    T
 }
 
 func newTypeState[T any](t reflect.Type) *typeState[T] {
-	ts := &typeState[T]{key: stateName(t), shared: holdsShared(t)}
+	ts := &typeState[T]{key: stateName(t), detach: compileDetacher(t)}
 	ts.codec, ts.err = compileCodec(t)
 	return ts
 }
@@ -386,14 +387,28 @@ func (ts *typeState[T]) mustCodec() *stateCodec {
 	return ts.codec
 }
 
-func (ts *typeState[T]) copyTo(dst, src []T) []T {
-	dst = append(dst[:0], src...)
-	if ts.shared {
-		t := reflect.TypeFor[T]()
-		for i := range dst {
-			unshare(t, unsafe.Pointer(&dst[i]))
-		}
+// copyTo makes dst a deep copy of src. reuse says that nobody else can hold on
+// to the slices inside dst, so that their memory may be written to.
+func (ts *typeState[T]) copyTo(dst, src []T, reuse bool) []T {
+	if ts.detach == nil {
+		return append(dst[:0], src...)
 	}
+	old := 0
+	if reuse {
+		old = min(len(dst), len(src))
+	}
+	dst = slices.Grow(dst[:old], len(src)-old)[:len(src)]
+	for i := range src {
+		var from unsafe.Pointer
+		if i < old {
+			from = unsafe.Pointer(&dst[i])
+		}
+		ts.tmp = src[i] // not in dst yet: that still has the old slices
+		ts.detach(unsafe.Pointer(&ts.tmp), from)
+		dst[i] = ts.tmp
+	}
+	var zero T
+	ts.tmp = zero
 	return dst
 }
 
@@ -465,7 +480,7 @@ func (s *Storage[T]) save(into storageSnap) storageSnap {
 	if s.hasPtrs && len(c.dense) > len(s.dense) {
 		clear(c.dense[len(s.dense):]) // do not pin values the old snapshot held
 	}
-	c.dense = s.ts.copyTo(c.dense, s.dense)
+	c.dense = s.ts.copyTo(c.dense, s.dense, true)
 	c.entities = append(c.entities[:0], s.entities...)
 	c.sparse = append(c.sparse[:0], s.sparse...)
 	c.identity = s.identity
@@ -481,7 +496,7 @@ func (s *Storage[T]) load(from storageSnap) {
 	if s.hasPtrs && len(s.dense) > len(c.dense) {
 		clear(s.dense[len(c.dense):])
 	}
-	s.dense = s.ts.copyTo(s.dense, c.dense)
+	s.dense = s.ts.copyTo(s.dense, c.dense, false)
 	s.entities = append(s.entities[:0], c.entities...)
 	s.sparse = append(s.sparse[:0], c.sparse...)
 	s.identity = c.identity
