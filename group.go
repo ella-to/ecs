@@ -106,6 +106,9 @@ func (w *World) registerGroup(storages ...storage) *groupState {
 		}
 	}
 	for _, st := range storages {
+		if st.isLocal() {
+			panic(fmt.Sprintf("ecs: component %s is local (see MarkLocal) and cannot be grouped", st.typeName()))
+		}
 		if st.ownerGroup() != nil {
 			panic(fmt.Sprintf("ecs: component %s is already owned by another group; use Query or Storage.Sort instead", st.typeName()))
 		}

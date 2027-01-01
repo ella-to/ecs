@@ -30,6 +30,8 @@ type World struct {
 	events     map[reflect.Type]eventQueue
 	eventsList []eventQueue // same queues as a flat slice — FlushEvents iterates this
 	pool       *Pool        // optional reusable worker pool for parallel passes
+	scratch    []byte       // reused by Checksum
+	views      []stateView  // reused by AppendState
 }
 
 // NewWorld creates an empty World.
@@ -206,6 +208,7 @@ func (w *World) lookupStorage[T any]() *Storage[T] {
 		bit:      bit,
 		hasPtrs:  hasPointers(t),
 		identity: true,
+		ts:       newTypeState[T](t),
 	}
 	w.storages[t] = s
 	w.list = append(w.list, s)

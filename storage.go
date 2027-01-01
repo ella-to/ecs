@@ -47,6 +47,14 @@ type storage interface {
 	typeName() string
 	sortRange(lo, hi uint32)
 	checkIdentity()
+
+	// Saving and restoring, see snapshot.go.
+	stateView
+	isLocal() bool
+	save(into storageSnap) storageSnap
+	load(from storageSnap)
+	dropDead()
+	decodeState(b []byte, versions []uint32, dead []bool, masks []uint64) (storageSnap, []byte, error)
 }
 
 // Storage is a sparse set holding every component of type T in the World.
@@ -68,6 +76,8 @@ type Storage[T any] struct {
 	id       uint32      // compact per-world component type ID
 	hasPtrs  bool        // T holds pointers, so remove/clear must zero dropped values
 	identity bool        // true when entities[d].index() == d for all d < len(dense)
+	local    bool        // not simulation state, see World.MarkLocal
+	ts       *typeState[T]
 }
 
 // Len returns the number of components currently stored.

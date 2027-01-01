@@ -1,6 +1,9 @@
 package ecs
 
-import "reflect"
+import (
+	"encoding/binary"
+	"reflect"
+)
 
 // Events is a double-buffered queue of events of type T — the pull-based
 // channel between systems that the rest of the library's design implies:
@@ -36,6 +39,9 @@ type Events[T any] struct {
 	back       []T    // events sent the frame before that
 	frontStart uint64 // sequence number of front[0]; back ends here
 	hasPtrs    bool   // T holds pointers, so flush/clear must zero dropped events
+	local      bool   // not simulation state, see World.MarkLocalEvents
+	tracked    []*TrackedReader[T]
+	ts         *typeState[T]
 }
 
 // eventQueue is the type-erased view of an Events[T], used by the World to
@@ -43,6 +49,13 @@ type Events[T any] struct {
 type eventQueue interface {
 	flush()
 	clear()
+
+	// Saving and restoring, see snapshot.go.
+	stateView
+	isLocal() bool
+	save(into eventSnap) eventSnap
+	load(from eventSnap)
+	decodeState(b []byte) (eventSnap, []byte, error)
 }
 
 // Send appends an event to the queue. It stays readable until the second
@@ -153,7 +166,7 @@ func (w *World) Events[T any]() *Events[T] {
 	if q, ok := w.events[t]; ok {
 		return q.(*Events[T])
 	}
-	q := &Events[T]{hasPtrs: hasPointers(t)}
+	q := &Events[T]{hasPtrs: hasPointers(t), ts: newTypeState[T](t)}
 	w.events[t] = q
 	w.eventsList = append(w.eventsList, q)
 	return q
@@ -173,4 +186,147 @@ func (w *World) FlushEvents() {
 	for _, q := range w.eventsList {
 		q.flush()
 	}
+}
+
+// MarkLocalEvents excludes event type T from the simulation state, the way
+// MarkLocal does for components.
+func (w *World) MarkLocalEvents[T any]() { w.Events[T]().local = true }
+
+// TrackedReader is an EventReader whose position is part of the world: it is
+// saved by Snapshot, rewound by Restore and included in Checksum and
+// AppendState. Systems that are re-run after a Restore need one, otherwise they
+// would not see replayed events again.
+//
+// A plain EventReader is not rewound, which makes it the right choice for sound
+// and effects: it stays past the events it has already delivered, so replaying a
+// few ticks does not play them twice.
+type TrackedReader[T any] struct{ r EventReader[T] }
+
+// TrackedReader registers a new tracked reader. Create readers once, during
+// setup and in the same order on every peer: their positions are matched up by
+// that order.
+func (ev *Events[T]) TrackedReader() *TrackedReader[T] {
+	r := &TrackedReader[T]{r: ev.Reader()}
+	ev.tracked = append(ev.tracked, r)
+	return r
+}
+
+// Each works like EventReader.Each.
+func (r *TrackedReader[T]) Each(fn func(T)) { r.r.Each(fn) }
+
+// Clear works like EventReader.Clear.
+func (r *TrackedReader[T]) Clear() { r.r.Clear() }
+
+// queueSnap is a saved Events[T].
+type queueSnap[T any] struct {
+	ts          *typeState[T]
+	front, back []T
+	frontStart  uint64
+	cursors     []uint64
+}
+
+func (q *queueSnap[T]) stateKey() string { return q.ts.key }
+func (q *queueSnap[T]) stateEmpty() bool {
+	return q.frontStart == 0 && len(q.front) == 0 && len(q.back) == 0
+}
+func (q *queueSnap[T]) reset() {
+	clear(q.front)
+	clear(q.back)
+	q.front, q.back, q.cursors, q.frontStart = q.front[:0], q.back[:0], q.cursors[:0], 0
+}
+func (q *queueSnap[T]) appendState(b []byte) []byte {
+	b = binary.AppendUvarint(b, q.frontStart)
+	b = binary.AppendUvarint(b, uint64(len(q.back)))
+	b = binary.AppendUvarint(b, uint64(len(q.front)))
+	b = binary.AppendUvarint(b, uint64(len(q.cursors)))
+	for _, c := range q.cursors {
+		b = binary.AppendUvarint(b, c)
+	}
+	b = q.ts.appendValues(b, q.back)
+	return q.ts.appendValues(b, q.front)
+}
+
+func (ev *Events[T]) stateKey() string { return ev.ts.key }
+func (ev *Events[T]) stateEmpty() bool {
+	return ev.frontStart == 0 && len(ev.front) == 0 && len(ev.back) == 0
+}
+func (ev *Events[T]) isLocal() bool { return ev.local }
+func (ev *Events[T]) appendState(b []byte) []byte {
+	q := queueSnap[T]{ts: ev.ts, front: ev.front, back: ev.back, frontStart: ev.frontStart}
+	for _, r := range ev.tracked {
+		q.cursors = append(q.cursors, r.r.next)
+	}
+	return q.appendState(b)
+}
+
+func (ev *Events[T]) save(into eventSnap) eventSnap {
+	if ev.local {
+		return nil
+	}
+	q, _ := into.(*queueSnap[T])
+	if q == nil {
+		q = &queueSnap[T]{ts: ev.ts}
+	}
+	q.reset()
+	q.front = ev.ts.copyTo(q.front, ev.front)
+	q.back = ev.ts.copyTo(q.back, ev.back)
+	q.frontStart = ev.frontStart
+	for _, r := range ev.tracked {
+		q.cursors = append(q.cursors, r.r.next)
+	}
+	return q
+}
+
+func (ev *Events[T]) load(from eventSnap) {
+	if ev.hasPtrs {
+		clear(ev.front)
+		clear(ev.back)
+	}
+	q, _ := from.(*queueSnap[T])
+	if q == nil {
+		ev.front, ev.back, ev.frontStart = ev.front[:0], ev.back[:0], 0
+		for _, r := range ev.tracked {
+			r.r.next = 0
+		}
+		return
+	}
+	ev.front = ev.ts.copyTo(ev.front, q.front)
+	ev.back = ev.ts.copyTo(ev.back, q.back)
+	ev.frontStart = q.frontStart
+	for i, r := range ev.tracked {
+		r.r.next = 0
+		if i < len(q.cursors) {
+			r.r.next = q.cursors[i]
+		}
+	}
+}
+
+func (ev *Events[T]) decodeState(b []byte) (eventSnap, []byte, error) {
+	var head [4]uint64 // frontStart, len(back), len(front), len(cursors)
+	for i := range head {
+		v, k := binary.Uvarint(b)
+		if k <= 0 || i > 0 && v > uint64(len(b)) {
+			return nil, nil, errShortState
+		}
+		head[i], b = v, b[k:]
+	}
+	q := &queueSnap[T]{ts: ev.ts, frontStart: head[0]}
+	if head[1] > head[0] {
+		return nil, nil, errShortState
+	}
+	for range head[3] {
+		v, k := binary.Uvarint(b)
+		if k <= 0 {
+			return nil, nil, errShortState
+		}
+		q.cursors, b = append(q.cursors, v), b[k:]
+	}
+	var err error
+	if q.back, b, err = ev.ts.decodeValues(b, int(head[1])); err != nil {
+		return nil, nil, err
+	}
+	if q.front, b, err = ev.ts.decodeValues(b, int(head[2])); err != nil {
+		return nil, nil, err
+	}
+	return q, b, nil
 }
